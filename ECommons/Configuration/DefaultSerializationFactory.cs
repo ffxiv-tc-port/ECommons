@@ -97,22 +97,29 @@ public class DefaultSerializationFactory : ISerializationFactory
         return Encoding.UTF8.GetBytes(Serialize(config));
     }
 
+    /// <summary>
+    /// Writes <paramref name="data"/> as UTF-8 with BOM (same bytes as <c>File.WriteAllText(path, data, Encoding.UTF8)</c>)
+    /// to <c>&lt;fullPath&gt;.new</c>, flushes it to disk, then replaces <paramref name="fullPath"/>.
+    /// </summary>
     public virtual void WriteFile(string fullPath, string data)
     {
-        var antiCorruptionPath = $"{fullPath}.new";
-        if(File.Exists(antiCorruptionPath))
-        {
-            var saveTo = $"{antiCorruptionPath}.{DateTimeOffset.Now.ToUnixTimeMilliseconds()}";
-            PluginLog.Warning($"Detected unsuccessfully saved file {antiCorruptionPath}: moving to {saveTo}");
-            Notify.Warning("Detected unsuccessfully saved configuration file.");
-            File.Move(antiCorruptionPath, saveTo);
-            PluginLog.Warning($"Success. Please manually check {saveTo} file contents.");
-        }
-        File.WriteAllText(antiCorruptionPath, data, Encoding.UTF8);
+        var antiCorruptionPath = PrepareAntiCorruptionPath(fullPath);
+        WriteDurably(antiCorruptionPath, Encoding.UTF8.Preamble, Encoding.UTF8.GetBytes(data ?? ""));
         File.Move(antiCorruptionPath, fullPath, true);
     }
 
+    /// <summary>
+    /// Writes <paramref name="data"/> to <c>&lt;fullPath&gt;.new</c>, flushes it to disk, then replaces <paramref name="fullPath"/>.
+    /// </summary>
     public virtual void WriteFile(string fullPath, byte[] data)
+    {
+        var antiCorruptionPath = PrepareAntiCorruptionPath(fullPath);
+        ArgumentNullException.ThrowIfNull(data);
+        WriteDurably(antiCorruptionPath, [], data);
+        File.Move(antiCorruptionPath, fullPath, true);
+    }
+
+    private static string PrepareAntiCorruptionPath(string fullPath)
     {
         var antiCorruptionPath = $"{fullPath}.new";
         if(File.Exists(antiCorruptionPath))
@@ -123,7 +130,17 @@ public class DefaultSerializationFactory : ISerializationFactory
             File.Move(antiCorruptionPath, saveTo);
             PluginLog.Warning($"Success. Please manually check {saveTo} file contents.");
         }
-        File.WriteAllBytes(antiCorruptionPath, data);
-        File.Move(antiCorruptionPath, fullPath, true);
+        return antiCorruptionPath;
+    }
+
+    // Without Flush(true) the rename can reach the disk before the data does: after a power loss the
+    // config file keeps its new length but reads back as all NUL, which deserializes to null.
+    // FileMode/FileShare match File.WriteAllText/WriteAllBytes, so readers see no difference.
+    private static void WriteDurably(string path, ReadOnlySpan<byte> preamble, ReadOnlySpan<byte> body)
+    {
+        using var fs = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.Read);
+        fs.Write(preamble);
+        fs.Write(body);
+        fs.Flush(true);
     }
 }

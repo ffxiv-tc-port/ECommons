@@ -3,6 +3,7 @@ using ECommons.DalamudServices;
 using ECommons.ImGuiMethods;
 using ECommons.Logging;
 using System;
+using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -66,6 +67,15 @@ public static class EzConfig
     /// Default configuration reference
     /// </summary>
     public static object? Config { get; private set; }
+
+    /// <summary>
+    /// Replaces default configuration reference: <see cref="Save"/> writes <paramref name="newReference"/> from now on (null makes it a no-op). Does not write anything by itself.
+    /// </summary>
+    public static T Set<T>(T newReference)
+    {
+        Config = newReference;
+        return newReference;
+    }
 
     private static bool WasCalled = false;
 
@@ -182,8 +192,10 @@ public static class EzConfig
             {
                 try
                 {
+                    TimeSpan elapsed;
                     lock(Configuration)
                     {
+                        var started = Stopwatch.GetTimestamp();
                         if(serializationFactory.IsBinary)
                         {
                             serializationFactory.WriteFile(path, serializedBinary);
@@ -192,8 +204,9 @@ public static class EzConfig
                         {
                             serializationFactory.WriteFile(path, serializedString);
                         }
-                        
+                        elapsed = Stopwatch.GetElapsedTime(started);
                     }
+                    ConfigFileSafety.ReportSlowSave(path, elapsed);
                 }
                 catch(Exception e)
                 {
@@ -228,14 +241,13 @@ public static class EzConfig
         {
             return new T();
         }
-        if(serializationFactory.IsBinary)
-        {
-            return serializationFactory.Deserialize<T>(serializationFactory.ReadFileAsBin(path)) ?? new T();
-        }
-        else
-        {
-            return serializationFactory.Deserialize<T>(serializationFactory.ReadFileAsText(path)) ?? new T();
-        }
+        var loaded = serializationFactory.IsBinary
+            ? serializationFactory.Deserialize<T>(serializationFactory.ReadFileAsBin(path))
+            : serializationFactory.Deserialize<T>(serializationFactory.ReadFileAsText(path));
+        if(loaded is not null) return loaded;
+        // Empty, whitespace, all-NUL and "null" files all land here; the next save overwrites the original.
+        ConfigFileSafety.BackupUnreadable(path);
+        return new T();
     }
 
     internal static void Dispose()
