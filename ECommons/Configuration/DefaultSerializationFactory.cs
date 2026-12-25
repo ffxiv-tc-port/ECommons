@@ -3,9 +3,11 @@ using ECommons.Logging;
 using ECommons.Reflection;
 using Newtonsoft.Json;
 using System;
+using System.Globalization;
 using System.IO;
 using System.Reflection;
 using System.Text;
+using System.Threading;
 
 namespace ECommons.Configuration;
 /// <summary>
@@ -84,7 +86,35 @@ public class DefaultSerializationFactory : ISerializationFactory
                 DefaultValueHandling = config.GetType().IsDefined(typeof(IgnoreDefaultValueAttribute), false) ? DefaultValueHandling.Ignore : DefaultValueHandling.Include
             };
         }
-        return JsonConvert.SerializeObject(config, settings);
+        return SerializeReusingBuffer(config, settings);
+    }
+
+    // Keeps the character buffer between calls (one per factory, at most about 5 MB).
+    private const int MaxRetainedChars = 1 << 21;
+    private StringBuilder? spareBuilder;
+
+    /// <summary>Same text as <c>JsonConvert.SerializeObject(config, settings)</c>; only the returned string is newly allocated once the buffer has grown to the config's size. Thread safe.</summary>
+    private string SerializeReusingBuffer(object config, JsonSerializerSettings settings)
+    {
+        var serializer = JsonSerializer.CreateDefault(settings);
+        var sb = Interlocked.Exchange(ref spareBuilder, null) ?? new StringBuilder(256);
+        var capacity = sb.Capacity;
+        var sw = new StringWriter(sb, CultureInfo.InvariantCulture);
+        using(var jsonWriter = new JsonTextWriter(sw))
+        {
+            jsonWriter.Formatting = serializer.Formatting;
+            serializer.Serialize(jsonWriter, config, null);
+        }
+        var result = sb.ToString();
+        var length = sb.Length;
+        if(length <= MaxRetainedChars)
+        {
+            // Clear() keeps the array only while the builder is still one chunk; once it grew past its capacity it has several.
+            if(length > capacity) sb = new StringBuilder(length + length / 8);
+            else sb.Clear();
+            Volatile.Write(ref spareBuilder, sb);
+        }
+        return result;
     }
 
     public string Serialize(object config)
@@ -104,7 +134,7 @@ public class DefaultSerializationFactory : ISerializationFactory
     public virtual void WriteFile(string fullPath, string data)
     {
         var antiCorruptionPath = PrepareAntiCorruptionPath(fullPath);
-        WriteDurably(antiCorruptionPath, Encoding.UTF8.Preamble, Encoding.UTF8.GetBytes(data ?? ""));
+        WriteDurably(antiCorruptionPath, data ?? "");
         File.Move(antiCorruptionPath, fullPath, true);
     }
 
@@ -141,6 +171,25 @@ public class DefaultSerializationFactory : ISerializationFactory
         using var fs = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.Read);
         fs.Write(preamble);
         fs.Write(body);
+        fs.Flush(true);
+    }
+
+    // Same bytes as Encoding.UTF8.Preamble + Encoding.UTF8.GetBytes(text), encoded in slices so the file never
+    // needs a byte array of its own size.
+    private static void WriteDurably(string path, string text)
+    {
+        using var fs = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.Read);
+        fs.Write(Encoding.UTF8.Preamble);
+        var encoder = Encoding.UTF8.GetEncoder();
+        Span<byte> buffer = stackalloc byte[4096];
+        var chars = text.AsSpan();
+        var completed = false;
+        while(!completed)
+        {
+            encoder.Convert(chars, buffer, true, out var charsUsed, out var bytesUsed, out completed);
+            fs.Write(buffer[..bytesUsed]);
+            chars = chars[charsUsed..];
+        }
         fs.Flush(true);
     }
 }
